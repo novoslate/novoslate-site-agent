@@ -1,15 +1,17 @@
 <?php
 /**
- * Form lead capture: sends each successful, non-spam form submission to Novoslate Ops, only while "Capture form leads"
- * is on for this client in Ops (read from the response to the daily report, never set in wp-admin).
+ * Form lead capture: tells Novoslate Ops that a successful, non-spam form submission happened, only while "Capture
+ * form leads" is on for this client in Ops (read from the response to the daily report, never set in wp-admin).
  *
- * Covers Elementor Pro forms, the Divi contact form, Contact Form 7 and Gravity Forms. Sends only the form name and id,
- * the page URL, the first name, a service or subject field when there is an obvious one, SHA-256 hashes of the email
- * and phone (same normalization as Ops, src/lib/leadRules.ts) and ad attribution. Never message bodies, addresses or
- * other contact details.
+ * Covers Elementor Pro forms, the Divi contact form, Contact Form 7 and Gravity Forms. No value typed into the form is
+ * ever sent, stored or logged: no names, emails, phones, services or messages, and no hashes of them. The fields are
+ * only read in memory during the form request to check that the submission is a lead (it has an email or a phone).
+ * The payload holds the form plugin, form name and id, the page URL, ad attribution, the site and agent version, a
+ * test flag and a submission id that comes from the form plugin (Gravity Forms entry id, Contact Form 7 timestamp),
+ * or is random for Elementor and Divi.
  *
  * Sending happens in a scheduled single event (WP-Cron), never during the form request, with retries and backoff, so a
- * failure never breaks or slows the form. Each submission has a submission id so it is sent once.
+ * failure never breaks or slows the form. Each submission id is sent once.
  *
  * Attribution: a small script stores gclid, gbraid, wbraid, UTMs, landing page and referrer in a first-party cookie
  * (nsa_attr, 90 days): first touch, plus the last Google click. It only loads while capture is on. No other tracking.
@@ -122,37 +124,13 @@ final class NSA_Leads {
 		return $out;
 	}
 
-	/* ---------- Hashing (must match Ops: src/lib/leadRules.ts) ---------- */
-
-	public static function email_hash( $email ) {
-		$e = strtolower( trim( (string) $email ) );
-		return is_email( $e ) ? hash( 'sha256', $e ) : '';
-	}
-
-	public static function phone_hash( $phone ) {
-		$raw = trim( (string) $phone );
-		$d   = preg_replace( '/\D/', '', $raw );
-		if ( '' === $d ) {
-			return '';
-		}
-		if ( 0 !== strpos( $raw, '+' ) && 10 === strlen( $d ) ) {
-			$d = '1' . $d;
-		}
-		return strlen( $d ) >= 8 && strlen( $d ) <= 15 ? hash( 'sha256', '+' . $d ) : '';
-	}
-
 	/* ---------- Fields ---------- */
 
 	/**
-	 * Pick email, phone, first name and an obvious service or subject field from a list of
-	 * array( key, label, type, value ). Everything else (messages, addresses, other fields) is dropped.
+	 * Whether a submission is a lead: it has an email or a phone. Takes a list of array( key, label, type, value ) and
+	 * returns only true or false; no value leaves this function.
 	 */
-	public static function extract( array $fields ) {
-		$email   = '';
-		$phone   = '';
-		$first   = '';
-		$full    = '';
-		$service = '';
+	public static function is_lead( array $fields ) {
 		foreach ( $fields as $f ) {
 			$k = strtolower( ( isset( $f['key'] ) ? $f['key'] : '' ) . ' ' . ( isset( $f['label'] ) ? $f['label'] : '' ) );
 			$t = strtolower( isset( $f['type'] ) ? (string) $f['type'] : '' );
@@ -164,39 +142,14 @@ final class NSA_Leads {
 			if ( '' === $v || in_array( $t, array( 'hidden', 'file', 'upload', 'password', 'honeypot', 'recaptcha', 'captcha' ), true ) ) {
 				continue;
 			}
-			if ( '' === $email && ( 'email' === $t || preg_match( '/e-?mail/', $k ) ) && is_email( $v ) ) {
-				$email = $v;
-				continue;
+			if ( ( 'email' === $t || preg_match( '/e-?mail/', $k ) ) && is_email( $v ) ) {
+				return true;
 			}
-			if ( '' === $phone && ( in_array( $t, array( 'tel', 'phone' ), true ) || preg_match( '/phone|mobile|cell|\btel\b/', $k ) ) && strlen( preg_replace( '/\D/', '', $v ) ) >= 7 ) {
-				$phone = $v;
-				continue;
-			}
-			if ( '' === $first && preg_match( '/first.?name|\bfname\b|given.?name/', $k ) ) {
-				$first = $v;
-				continue;
-			}
-			if ( preg_match( '/last.?name|surname|\blname\b|family.?name/', $k ) ) {
-				continue;
-			}
-			if ( '' === $full && preg_match( '/name/', $k ) && ! preg_match( '/company|business|organi[sz]ation|file|user|pet|dog|event/', $k ) && in_array( $t, array( '', 'text', 'name' ), true ) && strlen( $v ) <= 80 ) {
-				$full = $v;
-				continue;
-			}
-			if ( '' === $service && ! in_array( $t, array( 'textarea', 'message' ), true ) && preg_match( '/service|subject|project|interest|inquiry|enquiry|reason|topic|help with|looking for|type of/', $k ) && strlen( $v ) <= 100 && false === strpos( $v, "\n" ) ) {
-				$service = $v;
+			if ( ( in_array( $t, array( 'tel', 'phone' ), true ) || preg_match( '/phone|mobile|cell|\btel\b/', $k ) ) && strlen( preg_replace( '/\D/', '', $v ) ) >= 7 ) {
+				return true;
 			}
 		}
-		if ( '' === $first && '' !== $full ) {
-			$parts = preg_split( '/\s+/', $full );
-			$first = $parts[0];
-		}
-		return array(
-			'first_name' => substr( sanitize_text_field( $first ), 0, 60 ),
-			'service'    => substr( sanitize_text_field( $service ), 0, 100 ),
-			'email'      => $email,
-			'phone'      => $phone,
-		);
+		return false;
 	}
 
 	/**
@@ -240,17 +193,25 @@ final class NSA_Leads {
 
 	/**
 	 * Build the payload and schedule sending. Runs inside the form request, so it never throws and never calls Ops.
+	 * $entry_id is the form plugin's own submission id, or '' when it has none (Elementor, Divi): then the id is random
+	 * and a 15 second transient keyed on form id and page makes a double click send once. Nothing from the fields is
+	 * sent or stored: only $is_lead, the result of is_lead().
 	 */
-	public static function capture( $plugin, $form_id, $form_name, array $fields, $seed, $page ) {
+	public static function capture( $plugin, $form_id, $form_name, $is_lead, $entry_id, $page ) {
 		try {
-			if ( ! self::enabled() ) {
-				return;
+			if ( ! self::enabled() || ! $is_lead ) {
+				return; // Off, or not a lead (search, newsletter without contact, etc.).
 			}
-			$x = self::extract( $fields );
-			if ( '' === $x['email'] && '' === $x['phone'] ) {
-				return; // Not a lead (search, newsletter without contact, etc.).
+			$page = self::page_url( $page );
+			if ( '' === (string) $entry_id ) {
+				$dup = 'nsa_lead_' . md5( $plugin . '|' . $form_id . '|' . $page );
+				if ( get_transient( $dup ) ) {
+					return;
+				}
+				set_transient( $dup, 1, 15 );
+				$entry_id = wp_generate_password( 12, false );
 			}
-			$sid  = substr( preg_replace( '/[^A-Za-z0-9_.-]/', '', $plugin . '-' . $form_id . '-' . $seed ), 0, 120 );
+			$sid  = substr( preg_replace( '/[^A-Za-z0-9_.-]/', '', $plugin . '-' . $form_id . '-' . $entry_id ), 0, 120 );
 			$sent = get_option( self::SENT, array() );
 			if ( isset( $sent[ $sid ] ) || get_transient( 'nsa_lead_' . md5( $sid ) ) ) {
 				return;
@@ -263,11 +224,7 @@ final class NSA_Leads {
 				'form_plugin'   => $plugin,
 				'form_name'     => substr( sanitize_text_field( (string) $form_name ), 0, 120 ),
 				'form_id'       => substr( sanitize_text_field( (string) $form_id ), 0, 60 ),
-				'page'          => self::page_url( $page ),
-				'name'          => $x['first_name'],
-				'service'       => $x['service'],
-				'email_hash'    => self::email_hash( $x['email'] ),
-				'phone_hash'    => self::phone_hash( $x['phone'] ),
+				'page'          => $page,
 				'attribution'   => self::attribution(),
 				'site'          => home_url( '/' ),
 				'agent_version' => NSA_VERSION,
@@ -275,11 +232,11 @@ final class NSA_Leads {
 			);
 			wp_schedule_single_event( time(), self::CRON, array( $sid, $payload, 0 ) );
 		} catch ( \Throwable $e ) {
-			self::log( 'failed', 'capture: ' . $e->getMessage() );
+			self::log( 'failed', 'capture error' );
 		}
 	}
 
-	/** Contact Form 7: wpcf7_mail_sent fires only after a valid, non-spam submission. */
+	/** Contact Form 7: wpcf7_mail_sent fires only after a valid, non-spam submission. Id: form id and timestamp. */
 	public static function on_cf7( $form ) {
 		try {
 			if ( ! class_exists( 'WPCF7_Submission' ) ) {
@@ -297,14 +254,14 @@ final class NSA_Leads {
 				}
 				$fields[] = array( 'key' => $tag->name, 'label' => $tag->name, 'type' => $tag->basetype, 'value' => isset( $data[ $tag->name ] ) ? $data[ $tag->name ] : '' );
 			}
-			$seed = method_exists( $sub, 'get_posted_data_hash' ) ? $sub->get_posted_data_hash() : md5( wp_json_encode( $data ) );
-			self::capture( 'cf7', $form->id(), $form->title(), $fields, $seed . '-' . (int) $sub->get_meta( 'timestamp' ), (string) $sub->get_meta( 'url' ) );
+			$ts = (int) $sub->get_meta( 'timestamp' );
+			self::capture( 'cf7', $form->id(), $form->title(), self::is_lead( $fields ), $ts ? (string) $ts : '', (string) $sub->get_meta( 'url' ) );
 		} catch ( \Throwable $e ) {
-			self::log( 'failed', 'cf7: ' . $e->getMessage() );
+			self::log( 'failed', 'cf7 capture error' );
 		}
 	}
 
-	/** Gravity Forms: skips entries Gravity Forms marked as spam. */
+	/** Gravity Forms: skips entries Gravity Forms marked as spam. Id: the entry id. */
 	public static function on_gravity( $entry, $form ) {
 		try {
 			$status = self::prop( $entry, 'status' );
@@ -313,38 +270,34 @@ final class NSA_Leads {
 			}
 			$fields = array();
 			foreach ( (array) self::prop( $form, 'fields' ) as $field ) {
-				$id    = (string) self::prop( $field, 'id' );
-				$type  = (string) self::prop( $field, 'type' );
-				$label = trim( self::prop( $field, 'label' ) . ' ' . self::prop( $field, 'adminLabel' ) );
-				if ( 'name' === $type ) {
-					$fields[] = array( 'key' => 'first name', 'label' => $label, 'type' => 'text', 'value' => self::prop( $entry, $id . '.3' ) );
+				$id   = (string) self::prop( $field, 'id' );
+				$type = (string) self::prop( $field, 'type' );
+				if ( ! in_array( $type, array( 'email', 'phone', 'text' ), true ) ) {
 					continue;
 				}
-				if ( in_array( $type, array( 'address', 'textarea', 'fileupload', 'consent', 'html', 'section', 'page', 'captcha' ), true ) ) {
-					continue;
-				}
+				$label  = trim( self::prop( $field, 'label' ) . ' ' . self::prop( $field, 'adminLabel' ) );
 				$inputs = self::prop( $field, 'inputs' );
-				if ( is_array( $inputs ) && $inputs ) {
-					$vals = array();
+				$values = array( self::prop( $entry, $id ) );
+				if ( is_array( $inputs ) ) {
 					foreach ( $inputs as $in ) {
-						$vals[] = self::prop( $entry, (string) self::prop( $in, 'id' ) );
+						$values[] = self::prop( $entry, (string) self::prop( $in, 'id' ) );
 					}
-					$value = array_filter( $vals );
-				} else {
-					$value = self::prop( $entry, $id );
 				}
-				$fields[] = array( 'key' => $type, 'label' => $label, 'type' => $type, 'value' => $value );
+				foreach ( array_filter( $values, 'is_scalar' ) as $v ) {
+					$fields[] = array( 'key' => $type, 'label' => $label, 'type' => $type, 'value' => $v );
+				}
 			}
-			self::capture( 'gf', self::prop( $form, 'id' ), self::prop( $form, 'title' ), $fields, (string) self::prop( $entry, 'id' ), (string) self::prop( $entry, 'source_url' ) );
+			self::capture( 'gf', self::prop( $form, 'id' ), self::prop( $form, 'title' ), self::is_lead( $fields ), (string) self::prop( $entry, 'id' ), (string) self::prop( $entry, 'source_url' ) );
 		} catch ( \Throwable $e ) {
-			self::log( 'failed', 'gravity: ' . $e->getMessage() );
+			self::log( 'failed', 'gravity capture error' );
 		}
 	}
 
 	/**
 	 * Elementor Pro forms: new_record fires only after validation passed (required fields, honeypot, reCAPTCHA, Akismet
 	 * all stop the request before it), and after the form's actions ran. A failed action (the form's email, a webhook)
-	 * sets is_success to false but the submission is still a real lead, so only field errors skip it.
+	 * sets is_success to false but the submission is still a real lead, so only field errors skip it. No entry id, so
+	 * the id is random.
 	 */
 	public static function on_elementor( $record, $handler ) {
 		try {
@@ -362,13 +315,13 @@ final class NSA_Leads {
 			}
 			$form_id = (string) $record->get_form_settings( 'id' );
 			$page    = isset( $_POST['referrer'] ) ? wp_unslash( $_POST['referrer'] ) : wp_get_referer(); // phpcs:ignore WordPress.Security
-			self::capture( 'elementor', $form_id, (string) $record->get_form_settings( 'form_name' ), $fields, self::seed( $fields ), (string) $page );
+			self::capture( 'elementor', $form_id, (string) $record->get_form_settings( 'form_name' ), self::is_lead( $fields ), '', (string) $page );
 		} catch ( \Throwable $e ) {
-			self::log( 'failed', 'elementor: ' . $e->getMessage() );
+			self::log( 'failed', 'elementor capture error' );
 		}
 	}
 
-	/** Divi contact form: the action passes $et_contact_error, true when the captcha or spam check failed. */
+	/** Divi contact form: the action passes $et_contact_error, true when the captcha or spam check failed. Random id. */
 	public static function on_divi( $values, $et_contact_error, $info ) {
 		try {
 			if ( $et_contact_error ) {
@@ -384,15 +337,10 @@ final class NSA_Leads {
 			$form_id = $post_id . '-' . $num;
 			$title   = $post_id ? get_the_title( $post_id ) : '';
 			$page    = $post_id ? get_permalink( $post_id ) : home_url( add_query_arg( array() ) );
-			self::capture( 'divi', $form_id, $title ? 'Contact form (' . $title . ')' : 'Contact form', $fields, self::seed( $fields ), (string) $page );
+			self::capture( 'divi', $form_id, $title ? 'Contact form (' . $title . ')' : 'Contact form', self::is_lead( $fields ), '', (string) $page );
 		} catch ( \Throwable $e ) {
-			self::log( 'failed', 'divi: ' . $e->getMessage() );
+			self::log( 'failed', 'divi capture error' );
 		}
-	}
-
-	/** Submission id for plugins without one: the values, in 30 second windows, so a double click is sent once. */
-	private static function seed( array $fields ) {
-		return substr( md5( wp_json_encode( wp_list_pluck( $fields, 'value' ) ) . '|' . floor( time() / 30 ) ), 0, 16 );
 	}
 
 	/* ---------- Sending (WP-Cron) ---------- */
